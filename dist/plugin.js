@@ -1,5 +1,5 @@
 exports.repo = "hugo529100/hfs-MVfiles-covers"
-exports.version = 9.1
+exports.version = 9.4
 exports.description = "Complete media cover/thumbnail extraction and display system - supports video GIF/JPG thumbnails and audio cover extraction"
 exports.apiRequired = 12.91
 exports.frontend_js = 'main.js'
@@ -279,6 +279,9 @@ exports.config = {
 exports.configDialog = { maxWidth: '55em' }
 
 exports.changelog = [
+  { version: 9.4, message: "Album info organization now moves every non-audio file except the cache folder and system files into 'album info'. Playlists are moved with relative track paths rewritten to ../ so they keep working; PDFs, artwork, logs, unknown and video files are included. The cover distribution can read a cover from the folder root or 'album info'." },
+  { version: 9.3, message: "Album info organization: music-only folders with audio + cover art + album documents move PDFs/text/cue/log/artwork into an 'album info' subfolder. Cache, playlists and descript.ion/desktop.ini stay; the cover distribution can read a cover from the folder root or 'album info'." },
+  { version: 9.2, message: "Music-only album folders: when at least two consistently numbered tracks all lack covers (no cache/covers, no embedded art), a cover-named image is copied to cache/cover.jpg and distributed to cache/covers/<track>.jpg. Mixed folders, extra images/non-music files, unnumbered tracks, or any existing cover skip the batch." },
   { version: 9.0, message: "Cleanup improvements: entering a folder runs the cooled-down orphan scan; deleting a video immediately removes its thumbnails without waiting for the cooldown (independent of the auto-clean switch), then prunes empty cache/videothumbnail and cache folders locally and in graft mode. DELETE requests no longer schedule thumbnail extraction; extraction verifies the source before creating cache folders." },
   { version: 8.9, message: "thumbnail-fade cooperation: the one-time gate releases covers in small batches (6 per 40ms) so they fade in progressively instead of all at once. The viewport marker is persisted as data-in-view so React re-renders don't wipe it; file-show suspension now keeps visible covers intact." },
   { version: 8.8, message: "Hybrid GIF loading: after the one-time stats gate, GIF covers within about one viewport (600-1000px) load immediately; farther GIFs stay lazy and load when they approach. Loaded covers are never unloaded; non-GIF covers keep their original behavior." },
@@ -1176,6 +1179,29 @@ exports.init = api => {
   const CLEANUP_MIN_AGE_MS = 60 * 60 * 1000
   const CLEANUP_QUEUE_MAX = 200
 
+  // ================ Album Cover Distribution ================
+  // A music-only folder whose tracks are all numbered and all lack covers may
+  // use one folder-level cover-named image for every track.
+  const ALBUM_COVER_COOLDOWN_MS = 10 * 60 * 1000
+  const ALBUM_QUEUE_MAX = 200
+  const ALBUM_COVER_BASES = new Set([
+    'cover', 'folder', 'front', 'album', 'albumart', 'album_art', 'artwork', '封面'
+  ])
+  const ALBUM_COVER_PRIORITY = [
+    'cover', 'folder', 'front', 'album', 'album_art', 'albumart', 'artwork', '封面'
+  ]
+  const ALBUM_IMAGE_EXTS = new Set(['jpg', 'jpeg', 'png', 'webp', 'bmp', 'gif'])
+  const ALBUM_META_EXTS = new Set([
+    'ion', 'ini', 'cue', 'log', 'm3u', 'm3u8', 'nfo', 'txt', 'sfv', 'md5', 'accurip', 'db', 'pdf'
+  ])
+  const ALBUM_INFO_DIR = 'album info'
+  const ALBUM_INFO_DOC_EXTS = new Set(['pdf', 'txt', 'cue', 'log', 'nfo', 'accurip', 'sfv', 'md5'])
+  const ALBUM_INFO_PLAYLIST_EXTS = new Set(['m3u', 'm3u8'])
+  const ALBUM_INFO_SYSTEM = new Set(['descript.ion', 'desktop.ini', 'thumbs.db', '.ds_store'])
+  const albumCoverQueue = new Set()
+  const lastAlbumCoverCheck = new Map()
+  let albumCoverRunning = false
+
   function cleanupEnabled() { return api.getConfig('cleanupEnabled') !== false }
 
   const lastFolderScan = new Map()
@@ -1292,6 +1318,441 @@ exports.init = api => {
     await removeEmptyCacheDir(join(cachePath, VIDEO_THUMBNAIL_DIR))
     await removeEmptyCacheDir(join(cachePath, COVERS_DIR))
     await removeEmptyCacheDir(cachePath)
+  }
+
+  // ================ Album Cover Distribution ================
+
+  function getAlbumFFmpegPath() {
+    return api.getConfig('ffmpeg_path') || 'ffmpeg'
+  }
+
+  function getAlbumFFprobePath() {
+    const exe = process.platform === 'win32' ? 'ffprobe.exe' : 'ffprobe'
+    const ffmpeg = getAlbumFFmpegPath()
+    const candidates = []
+    if (/[\\/]/.test(ffmpeg)) candidates.push(join(dirname(ffmpeg), exe))
+    try { candidates.push(join(process.cwd(), exe)) } catch {}
+    candidates.push(exe)
+    for (const candidate of candidates) {
+      try {
+        if (!/[\\/]/.test(candidate) || fs.existsSync(candidate)) return candidate
+      } catch {}
+    }
+    return exe
+  }
+
+  // ok=false means "could not verify" and the album batch must skip.
+  function probeEmbeddedCover(filePath) {
+    return new Promise(resolve => {
+      let settled = false
+      let timer = null
+      const finish = result => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(result)
+      }
+      let proc
+      try {
+        proc = spawn(getAlbumFFprobePath(), [
+          '-v', 'error', '-select_streams', 'v',
+          '-show_entries', 'stream=codec_type', '-of', 'json', filePath
+        ])
+      } catch (e) {
+        return finish({ ok: false, has: true })
+      }
+      let out = ''
+      timer = setTimeout(() => {
+        try { proc.kill() } catch {}
+        finish({ ok: false, has: true })
+      }, 15000)
+      if (proc.stdout) proc.stdout.on('data', data => { out += data.toString() })
+      proc.on('error', () => finish({ ok: false, has: true }))
+      proc.on('exit', code => {
+        if (code !== 0) return finish({ ok: false, has: true })
+        try {
+          const parsed = JSON.parse(out)
+          finish({ ok: true, has: Array.isArray(parsed.streams) && parsed.streams.length > 0 })
+        } catch (e) {
+          finish({ ok: false, has: true })
+        }
+      })
+    })
+  }
+
+  function convertImageToJpg(source, destination) {
+    return new Promise(resolve => {
+      let settled = false
+      let timer = null
+      const finish = ok => {
+        if (settled) return
+        settled = true
+        if (timer) clearTimeout(timer)
+        resolve(ok)
+      }
+      let proc
+      try {
+        proc = spawn(getAlbumFFmpegPath(), [
+          '-y', '-i', source, '-frames:v', '1', '-q:v', '2', destination
+        ])
+      } catch (e) {
+        return finish(false)
+      }
+      timer = setTimeout(() => {
+        try { proc.kill() } catch {}
+        finish(false)
+      }, 30000)
+      proc.on('error', () => finish(false))
+      proc.on('exit', code => finish(code === 0))
+    })
+  }
+
+  async function makeAlbumJpg(source, destination) {
+    const ext = mediaExtName(source)
+    try {
+      if (ext === 'jpg' || ext === 'jpeg') {
+        await fsp.copyFile(source, destination)
+        return true
+      }
+      return await convertImageToJpg(source, destination)
+    } catch (e) {
+      return false
+    }
+  }
+
+  // "01 - Title", "02-Title", "03.Title", "04_Title", "05 Title"
+  function parseAlbumTrackNumber(name) {
+    const match = /^(\d{1,3})(?:\s*[-._)]\s*|\s+)/.exec(name)
+    if (!match) return null
+    const number = Number(match[1])
+    return Number.isInteger(number) && number > 0 ? number : null
+  }
+
+  async function distributeAlbumCover(folder, source, bases) {
+    const cacheDir = join(folder, CACHE_DIR)
+    const coversDir = join(cacheDir, COVERS_DIR)
+    try {
+      await fsp.mkdir(coversDir, { recursive: true })
+    } catch (e) {
+      debugLog(`[AlbumCover] Cannot create ${coversDir}: ${e.message}`)
+      return
+    }
+
+    const rootCover = join(cacheDir, 'cover.jpg')
+    const tempRoot = join(cacheDir, `tmp_album_cover_${Date.now()}.jpg`)
+    const built = await makeAlbumJpg(source, tempRoot)
+    if (!built) {
+      await fsp.rm(tempRoot, { force: true }).catch(() => {})
+      debugLog(`[AlbumCover] Cannot read cover image: ${source}`)
+      return
+    }
+    try {
+      await fsp.rm(rootCover, { force: true }).catch(() => {})
+      await fsp.rename(tempRoot, rootCover)
+    } catch (e) {
+      await fsp.rm(tempRoot, { force: true }).catch(() => {})
+      debugLog(`[AlbumCover] Cannot write ${rootCover}: ${e.message}`)
+      return
+    }
+
+    let made = 0
+    for (let index = 0; index < bases.length; index++) {
+      if (cleanupDisposed) break
+      const destination = join(coversDir, bases[index] + '.jpg')
+      if (fs.existsSync(destination)) continue
+      const temp = join(coversDir, `tmp_album_${Date.now()}_${index}.jpg`)
+      try {
+        // Recreate in case the cleanup pruned an empty covers folder concurrently.
+        await fsp.mkdir(coversDir, { recursive: true })
+        await fsp.copyFile(rootCover, temp)
+        await fsp.rename(temp, destination)
+        made++
+        if (graftEnabled() && graftMusicEnabled()) {
+          try {
+            await mirrorThumbToGraft(destination, 'audio')
+          } catch (e) {
+            debugLog(`[AlbumCover] Graft mirror failed: ${e.message}`)
+          }
+        }
+      } catch (e) {
+        await fsp.rm(temp, { force: true }).catch(() => {})
+        debugLog(`[AlbumCover] Cannot write ${destination}: ${e.message}`)
+      }
+    }
+    if (made)
+      debugLog(`[AlbumCover] Distributed ${made} cover(s) in ${folder}`)
+  }
+
+  async function ensureAlbumCover(folder) {
+    if (cleanupDisposed || !folder) return
+    if (api.getConfig('extract_covers') === false) return
+
+    let entries
+    try {
+      entries = await fsp.readdir(folder, { withFileTypes: true })
+    } catch (e) {
+      debugLog(`[AlbumCover] Cannot read ${folder}: ${e.message}`)
+      return
+    }
+
+    const audioNames = []
+    const coverCandidates = []
+    let infoEntries = null
+
+    for (const entry of entries) {
+      if (cleanupDisposed) return
+      if (entry.isDirectory()) {
+        if (entry.name === CACHE_DIR) continue
+        if (entry.name === ALBUM_INFO_DIR) {
+          try {
+            infoEntries = await fsp.readdir(join(folder, ALBUM_INFO_DIR), { withFileTypes: true })
+          } catch (e) {
+            debugLog(`[AlbumCover] Skip ${folder}: cannot read ${ALBUM_INFO_DIR}`)
+            return
+          }
+          continue
+        }
+        debugLog(`[AlbumCover] Skip ${folder}: subdirectory ${entry.name}`)
+        return
+      }
+      const name = entry.name
+      const ext = mediaExtName(name)
+      if (!ext) continue
+      if (AUDIO_FILE_EXTS.includes(ext)) {
+        audioNames.push(name)
+        continue
+      }
+      if (VIDEO_FILE_EXTS.includes(ext)) {
+        debugLog(`[AlbumCover] Skip ${folder}: video ${name}`)
+        return
+      }
+      if (ALBUM_IMAGE_EXTS.has(ext)) {
+        if (ALBUM_COVER_BASES.has(mediaBaseName(name).toLowerCase()))
+          coverCandidates.push({ name, path: join(folder, name) })
+        continue
+      }
+      if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) continue
+      debugLog(`[AlbumCover] Skip ${folder}: non-music file ${name}`)
+      return
+    }
+
+    if (infoEntries) {
+      const infoFolder = join(folder, ALBUM_INFO_DIR)
+      for (const entry of infoEntries) {
+        if (cleanupDisposed) return
+        if (entry.isDirectory()) {
+          debugLog(`[AlbumCover] Skip ${folder}: subdirectory in ${ALBUM_INFO_DIR}`)
+          return
+        }
+        const name = entry.name
+        const ext = mediaExtName(name)
+        if (!ext) continue
+        if (AUDIO_FILE_EXTS.includes(ext) || VIDEO_FILE_EXTS.includes(ext)) {
+          debugLog(`[AlbumCover] Skip ${folder}: media inside ${ALBUM_INFO_DIR}`)
+          return
+        }
+        if (ALBUM_IMAGE_EXTS.has(ext)) {
+          if (ALBUM_COVER_BASES.has(mediaBaseName(name).toLowerCase()))
+            coverCandidates.push({ name, path: join(infoFolder, name) })
+          continue
+        }
+        if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) continue
+        debugLog(`[AlbumCover] Skip ${folder}: unknown file in ${ALBUM_INFO_DIR}`)
+        return
+      }
+    }
+
+    if (audioNames.length < 2) return
+    if (!coverCandidates.length) return
+
+    const bases = audioNames.map(name => mediaBaseName(name))
+    const trackNumbers = bases.map(base => parseAlbumTrackNumber(base))
+    if (trackNumbers.some(number => number === null)) {
+      debugLog(`[AlbumCover] Skip ${folder}: filenames are not consistently numbered`)
+      return
+    }
+    if (new Set(trackNumbers).size !== trackNumbers.length) {
+      debugLog(`[AlbumCover] Skip ${folder}: duplicate track numbers`)
+      return
+    }
+    const minTrack = Math.min(...trackNumbers)
+    const maxTrack = Math.max(...trackNumbers)
+    if (minTrack !== 1 || maxTrack > trackNumbers.length + 3) {
+      debugLog(`[AlbumCover] Skip ${folder}: track numbers ${minTrack}-${maxTrack} are not album-like`)
+      return
+    }
+
+    // Every track must lack a cover: no cached cover and no embedded art.
+    for (const base of bases) {
+      if (fs.existsSync(join(folder, CACHE_DIR, COVERS_DIR, base + '.jpg'))) {
+        debugLog(`[AlbumCover] Skip ${folder}: existing cover for ${base}`)
+        return
+      }
+    }
+    for (const name of audioNames) {
+      if (cleanupDisposed) return
+      const probe = await probeEmbeddedCover(join(folder, name))
+      if (!probe.ok) {
+        debugLog(`[AlbumCover] Skip ${folder}: cannot verify embedded cover for ${name}`)
+        return
+      }
+      if (probe.has) {
+        debugLog(`[AlbumCover] Skip ${folder}: embedded cover in ${name}`)
+        return
+      }
+    }
+
+    coverCandidates.sort((a, b) => {
+      const aPriority = ALBUM_COVER_PRIORITY.indexOf(mediaBaseName(a.name).toLowerCase())
+      const bPriority = ALBUM_COVER_PRIORITY.indexOf(mediaBaseName(b.name).toLowerCase())
+      if (aPriority !== bPriority) return aPriority - bPriority
+      const rank = ext => (ext === 'jpg' || ext === 'jpeg') ? 0 : 1
+      return rank(mediaExtName(a.name)) - rank(mediaExtName(b.name))
+    })
+    await distributeAlbumCover(folder, coverCandidates[0].path, bases)
+  }
+
+  // Move album information (cover art, PDFs, logs, etc.) into one folder.
+  // Album information organizer: every non-audio file goes into "album info",
+  // except the cache folder and system files. Playlists are moved with their
+  // relative paths rewritten so they still resolve from inside the subfolder.
+  async function movePlaylistIntoInfo(source, destination) {
+    try {
+      let text = await fsp.readFile(source, 'utf8')
+      const hasBom = text.charCodeAt(0) === 0xFEFF
+      if (hasBom) text = text.slice(1)
+      const rewritten = text.split(/\r?\n/).map(line => {
+        const trimmed = line.trim()
+        if (!trimmed) return line
+        if (trimmed.startsWith('#')
+          || trimmed.startsWith('http://') || trimmed.startsWith('https://')
+          || trimmed.startsWith('//') || trimmed.startsWith('/') || trimmed.startsWith('\\')
+          || /^[A-Za-z]:[\\/]/.test(trimmed)
+          || trimmed.startsWith('../') || trimmed.startsWith('..\\')) return line
+        return line.replace(/^(\s*)/, '$1../')
+      })
+      const temp = destination + '.tmp'
+      await fsp.writeFile(temp, (hasBom ? '\uFEFF' : '') + rewritten.join('\r\n'), 'utf8')
+      await fsp.rm(destination, { force: true }).catch(() => {})
+      await fsp.rename(temp, destination)
+      await fsp.unlink(source)
+      return true
+    } catch (e) {
+      await fsp.rm(destination + '.tmp', { force: true }).catch(() => {})
+      debugLog(`[AlbumInfo] Cannot move playlist ${source}: ${e.message}`)
+      return false
+    }
+  }
+
+  async function organizeAlbumInfo(folder) {
+    if (cleanupDisposed || !folder) return
+
+    let entries
+    try {
+      entries = await fsp.readdir(folder, { withFileTypes: true })
+    } catch (e) {
+      return
+    }
+
+    const audioNames = []
+    const moveNames = []
+    for (const entry of entries) {
+      if (cleanupDisposed) return
+      if (entry.isDirectory()) {
+        if (entry.name === CACHE_DIR) continue
+        if (entry.name === ALBUM_INFO_DIR) continue
+        debugLog(`[AlbumInfo] Skip ${folder}: subdirectory ${entry.name}`)
+        return
+      }
+      const name = entry.name
+      if (ALBUM_INFO_SYSTEM.has(name.toLowerCase())) continue
+      const ext = mediaExtName(name)
+      if (ext && AUDIO_FILE_EXTS.includes(ext)) {
+        audioNames.push(name)
+        continue
+      }
+      moveNames.push({ name, playlist: ALBUM_INFO_PLAYLIST_EXTS.has(ext) })
+    }
+
+    if (audioNames.length < 1 || !moveNames.length) return
+
+    const infoDir = join(folder, ALBUM_INFO_DIR)
+    const moves = []
+    for (const item of moveNames) {
+      const source = join(folder, item.name)
+      const destination = join(infoDir, item.name)
+      if (fs.existsSync(destination)) {
+        debugLog(`[AlbumInfo] Skip existing destination: ${destination}`)
+        continue
+      }
+      moves.push({ source, destination, playlist: item.playlist })
+    }
+    if (!moves.length) return
+
+    try {
+      await fsp.mkdir(infoDir, { recursive: true })
+    } catch (e) {
+      debugLog(`[AlbumInfo] Cannot create ${infoDir}: ${e.message}`)
+      return
+    }
+
+    let moved = 0
+    for (const move of moves) {
+      if (move.playlist) {
+        if (await movePlaylistIntoInfo(move.source, move.destination)) moved++
+        continue
+      }
+      try {
+        await fsp.rename(move.source, move.destination)
+        moved++
+      } catch (e) {
+        debugLog(`[AlbumInfo] Cannot move ${move.source}: ${e.message}`)
+      }
+    }
+    if (moved)
+      debugLog(`[AlbumInfo] Moved ${moved} file(s) into ${ALBUM_INFO_DIR} in ${folder}`)
+  }
+
+  function queueAlbumCover(folder) {
+    if (cleanupDisposed || !folder) return
+    if (albumCoverQueue.has(folder)) return
+    if (albumCoverQueue.size >= ALBUM_QUEUE_MAX) return
+    const last = lastAlbumCoverCheck.get(folder)
+    if (last && Date.now() - last < ALBUM_COVER_COOLDOWN_MS) return
+    albumCoverQueue.add(folder)
+    runAlbumCoverQueue()
+  }
+
+  async function runAlbumCoverQueue() {
+    if (albumCoverRunning || cleanupDisposed) return
+    albumCoverRunning = true
+    try {
+      while (albumCoverQueue.size && !cleanupDisposed) {
+        const folder = albumCoverQueue.values().next().value
+        albumCoverQueue.delete(folder)
+        lastAlbumCoverCheck.set(folder, Date.now())
+        if (lastAlbumCoverCheck.size > 500) {
+          const cutoff = Date.now() - 24 * 3600 * 1000
+          for (const [key, value] of lastAlbumCoverCheck)
+            if (value < cutoff) lastAlbumCoverCheck.delete(key)
+        }
+        try {
+          await ensureAlbumCover(folder)
+        } catch (e) {
+          debugLog(`[AlbumCover] Failed ${folder}: ${e && e.message}`)
+        }
+        try {
+          await organizeAlbumInfo(folder)
+        } catch (e) {
+          debugLog(`[AlbumInfo] Failed ${folder}: ${e && e.message}`)
+        }
+        await new Promise(resolve => setImmediate(resolve))
+      }
+    } finally {
+      albumCoverRunning = false
+      if (albumCoverQueue.size && !cleanupDisposed)
+        runAlbumCoverQueue()
+    }
   }
 
   // Check and clean a single folder (non recursive: every folder has its own cache).
@@ -1516,6 +1977,7 @@ exports.init = api => {
   api.events.on('listDiskFolder', ({ path: folder }) => {
     if (!folder) return
     queueFolderCleanup(folder)
+    queueAlbumCover(folder)
   })
 
   api.events.on('deleting', ({ node }) => {
