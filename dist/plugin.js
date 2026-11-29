@@ -1,5 +1,5 @@
 exports.repo = "hugo529100/hfs-MVfiles-covers"
-exports.version = 9.4
+exports.version = 9.8
 exports.description = "Complete media cover/thumbnail extraction and display system - supports video GIF/JPG thumbnails and audio cover extraction"
 exports.apiRequired = 12.91
 exports.frontend_js = 'main.js'
@@ -273,12 +273,24 @@ exports.config = {
     label: 'Auto-clean orphan thumbnails',
     helperText: 'Remove thumbnails and covers whose media file no longer exists. Runs when a folder is listed and right after a file is deleted (built-in safety: only files older than 60 minutes, at most one check every 10 minutes per folder).',
     xs: 6
+  },
+  albumInfoOrganize: {
+    showIf: values => values.config_tab === 'system',
+    type: 'boolean',
+    defaultValue: true,
+    label: 'Auto-organize album info',
+    helperText: 'Move targeted album info files (NFO/TXT/PDF/CUE/LOG/playlists and cover art) into the "album info" subfolder when a music folder is listed. Other files stay. This switch does not affect album cover distribution. Default: on.',
+    xs: 6
   }
 }
 
 exports.configDialog = { maxWidth: '55em' }
 
 exports.changelog = [
+  { version: 9.8, message: "Added an 'Auto-organize album info' backend switch in the System tab, enabled by default. It controls only the targeted album info organization; album cover distribution is unchanged. When off, folders are left untouched by the organizer." },
+  { version: 9.7, message: "Album info organization now only moves targeted files: nfo/txt/pdf/cue/log/playlists/checksums and cover-style images (cover/front/folder/back/booklet/...). Other images, unknown and video files stay at the root. The clutter>audio guard still counts all non-music files and blocks both organization and cover distribution." },
+  { version: 9.6, message: "The non-music > audio guard now also prevents album cover distribution: a file dump with only a few songs gets neither reorganization nor cache covers. cache, album info and system files are excluded from the count; equal counts are still allowed." },
+  { version: 9.5, message: "Album info organization is skipped when non-music files outnumber audio files, so a file dump with only a few songs is not reorganized. The count excludes cache, album info and system files; equal counts are still organized." },
   { version: 9.4, message: "Album info organization now moves every non-audio file except the cache folder and system files into 'album info'. Playlists are moved with relative track paths rewritten to ../ so they keep working; PDFs, artwork, logs, unknown and video files are included. The cover distribution can read a cover from the folder root or 'album info'." },
   { version: 9.3, message: "Album info organization: music-only folders with audio + cover art + album documents move PDFs/text/cue/log/artwork into an 'album info' subfolder. Cache, playlists and descript.ion/desktop.ini stay; the cover distribution can read a cover from the folder root or 'album info'." },
   { version: 9.2, message: "Music-only album folders: when at least two consistently numbered tracks all lack covers (no cache/covers, no embedded art), a cover-named image is copied to cache/cover.jpg and distributed to cache/covers/<track>.jpg. Mixed folders, extra images/non-music files, unnumbered tracks, or any existing cover skip the batch." },
@@ -1198,11 +1210,16 @@ exports.init = api => {
   const ALBUM_INFO_DOC_EXTS = new Set(['pdf', 'txt', 'cue', 'log', 'nfo', 'accurip', 'sfv', 'md5'])
   const ALBUM_INFO_PLAYLIST_EXTS = new Set(['m3u', 'm3u8'])
   const ALBUM_INFO_SYSTEM = new Set(['descript.ion', 'desktop.ini', 'thumbs.db', '.ds_store'])
+  const ALBUM_INFO_TARGET_IMAGE_BASES = new Set([
+    'cover', 'folder', 'front', 'back', 'booklet', 'inlay', 'disc', 'cd', 'label',
+    'scan', 'scans', 'artwork', 'album', 'albumart', 'album_art', '封面'
+  ])
   const albumCoverQueue = new Set()
   const lastAlbumCoverCheck = new Map()
   let albumCoverRunning = false
 
   function cleanupEnabled() { return api.getConfig('cleanupEnabled') !== false }
+  function albumInfoOrganizeEnabled() { return api.getConfig('albumInfoOrganize') !== false }
 
   const lastFolderScan = new Map()
   const folderScanQueue = new Set()
@@ -1428,6 +1445,14 @@ exports.init = api => {
     return Number.isInteger(number) && number > 0 ? number : null
   }
 
+  function isAlbumInfoTarget(name) {
+    const ext = mediaExtName(name)
+    if (ALBUM_INFO_DOC_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) return true
+    if (ALBUM_IMAGE_EXTS.has(ext)
+      && ALBUM_INFO_TARGET_IMAGE_BASES.has(mediaBaseName(name).toLowerCase())) return true
+    return false
+  }
+
   async function distributeAlbumCover(folder, source, bases) {
     const cacheDir = join(folder, CACHE_DIR)
     const coversDir = join(cacheDir, COVERS_DIR)
@@ -1497,6 +1522,7 @@ exports.init = api => {
 
     const audioNames = []
     const coverCandidates = []
+    let nonMusicCount = 0
     let infoEntries = null
 
     for (const entry of entries) {
@@ -1517,7 +1543,10 @@ exports.init = api => {
       }
       const name = entry.name
       const ext = mediaExtName(name)
-      if (!ext) continue
+      if (!ext) {
+        if (!ALBUM_INFO_SYSTEM.has(name.toLowerCase())) nonMusicCount++
+        continue
+      }
       if (AUDIO_FILE_EXTS.includes(ext)) {
         audioNames.push(name)
         continue
@@ -1527,11 +1556,15 @@ exports.init = api => {
         return
       }
       if (ALBUM_IMAGE_EXTS.has(ext)) {
+        nonMusicCount++
         if (ALBUM_COVER_BASES.has(mediaBaseName(name).toLowerCase()))
           coverCandidates.push({ name, path: join(folder, name) })
         continue
       }
-      if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) continue
+      if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) {
+        if (!ALBUM_INFO_SYSTEM.has(name.toLowerCase())) nonMusicCount++
+        continue
+      }
       debugLog(`[AlbumCover] Skip ${folder}: non-music file ${name}`)
       return
     }
@@ -1546,17 +1579,24 @@ exports.init = api => {
         }
         const name = entry.name
         const ext = mediaExtName(name)
-        if (!ext) continue
+        if (!ext) {
+          if (!ALBUM_INFO_SYSTEM.has(name.toLowerCase())) nonMusicCount++
+          continue
+        }
         if (AUDIO_FILE_EXTS.includes(ext) || VIDEO_FILE_EXTS.includes(ext)) {
           debugLog(`[AlbumCover] Skip ${folder}: media inside ${ALBUM_INFO_DIR}`)
           return
         }
         if (ALBUM_IMAGE_EXTS.has(ext)) {
+          nonMusicCount++
           if (ALBUM_COVER_BASES.has(mediaBaseName(name).toLowerCase()))
             coverCandidates.push({ name, path: join(infoFolder, name) })
           continue
         }
-        if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) continue
+        if (ALBUM_META_EXTS.has(ext) || ALBUM_INFO_PLAYLIST_EXTS.has(ext)) {
+          if (!ALBUM_INFO_SYSTEM.has(name.toLowerCase())) nonMusicCount++
+          continue
+        }
         debugLog(`[AlbumCover] Skip ${folder}: unknown file in ${ALBUM_INFO_DIR}`)
         return
       }
@@ -1564,6 +1604,10 @@ exports.init = api => {
 
     if (audioNames.length < 2) return
     if (!coverCandidates.length) return
+    if (nonMusicCount > audioNames.length) {
+      debugLog(`[AlbumCover] Skip ${folder}: ${nonMusicCount} non-music file(s) > ${audioNames.length} audio file(s)`)
+      return
+    }
 
     const bases = audioNames.map(name => mediaBaseName(name))
     const trackNumbers = bases.map(base => parseAlbumTrackNumber(base))
@@ -1645,6 +1689,7 @@ exports.init = api => {
   }
 
   async function organizeAlbumInfo(folder) {
+    if (!albumInfoOrganizeEnabled()) return
     if (cleanupDisposed || !folder) return
 
     let entries
@@ -1655,7 +1700,8 @@ exports.init = api => {
     }
 
     const audioNames = []
-    const moveNames = []
+    const targetMoves = []
+    let clutterCount = 0
     for (const entry of entries) {
       if (cleanupDisposed) return
       if (entry.isDirectory()) {
@@ -1671,14 +1717,22 @@ exports.init = api => {
         audioNames.push(name)
         continue
       }
-      moveNames.push({ name, playlist: ALBUM_INFO_PLAYLIST_EXTS.has(ext) })
+      clutterCount++
+      if (isAlbumInfoTarget(name))
+        targetMoves.push({ name, playlist: ALBUM_INFO_PLAYLIST_EXTS.has(ext) })
     }
 
-    if (audioNames.length < 1 || !moveNames.length) return
+    if (audioNames.length < 1 || !targetMoves.length) return
+
+    // A file dump with only one or two songs should not be reorganized.
+    if (clutterCount > audioNames.length) {
+      debugLog(`[AlbumInfo] Skip ${folder}: ${clutterCount} non-music file(s) > ${audioNames.length} audio file(s)`)
+      return
+    }
 
     const infoDir = join(folder, ALBUM_INFO_DIR)
     const moves = []
-    for (const item of moveNames) {
+    for (const item of targetMoves) {
       const source = join(folder, item.name)
       const destination = join(infoDir, item.name)
       if (fs.existsSync(destination)) {
@@ -1741,10 +1795,12 @@ exports.init = api => {
         } catch (e) {
           debugLog(`[AlbumCover] Failed ${folder}: ${e && e.message}`)
         }
-        try {
-          await organizeAlbumInfo(folder)
-        } catch (e) {
-          debugLog(`[AlbumInfo] Failed ${folder}: ${e && e.message}`)
+        if (albumInfoOrganizeEnabled()) {
+          try {
+            await organizeAlbumInfo(folder)
+          } catch (e) {
+            debugLog(`[AlbumInfo] Failed ${folder}: ${e && e.message}`)
+          }
         }
         await new Promise(resolve => setImmediate(resolve))
       }
