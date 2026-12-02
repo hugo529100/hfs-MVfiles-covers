@@ -1,11 +1,11 @@
 exports.repo = "hugo529100/hfs-MVfiles-covers"
-exports.version = 9.8
+exports.version = 9.9
 exports.description = "Complete media cover/thumbnail extraction and display system - supports video GIF/JPG thumbnails and audio cover extraction"
 exports.apiRequired = 12.91
 exports.frontend_js = 'main.js'
 exports.frontend_css = 'style.css'
 exports.depend = [{ "repo": "rejetto/thumbnails", "version": 4 }]
-exports.afterPlugin = 'Musicplayer+'
+exports.afterPlugin = 'Musicplayer'
 
 // ================ Configuration Panel ================
 exports.config = {
