@@ -204,6 +204,11 @@
     const isAudio = audioExts.includes(ext);
     const isVideo = videoExts.includes(ext);
 
+    // CloudMusics Bilibili videos have their own cached Bilibili cover.
+    // Do not let MVfiles-covers replace it with a generated video frame.
+    if (isVideo && /\/CloudMusics\/Bilibili-Music\//.test(String(entry.uri || '')))
+      return [];
+
     if (!isAudio && !isVideo) return [];
 
     const baseUri = entry.uri.replace(/[^/]+$/, '');

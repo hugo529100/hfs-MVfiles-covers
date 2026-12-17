@@ -1,5 +1,5 @@
 exports.repo = "hugo529100/hfs-MVfiles-covers"
-exports.version = 9.9
+exports.version = 10.0
 exports.description = "Complete media cover/thumbnail extraction and display system - supports video GIF/JPG thumbnails and audio cover extraction"
 exports.apiRequired = 12.91
 exports.frontend_js = 'main.js'
@@ -287,6 +287,8 @@ exports.config = {
 exports.configDialog = { maxWidth: '55em' }
 
 exports.changelog = [
+  { version: 9.12, message: "Graft mode cache is now a full mirror of the local cache folder: thumbnails, covers, cover.jpg and other cache files/subfolders are synchronized. The first sync after start/config change compares both trees; later syncs use a local manifest and only apply additions/changes/removals, avoiding a full graft scan. Video/music graft switches still filter their subtrees, empty cache folders are pruned, and mirror sync also runs when auto-clean is disabled." },
+  { version: 9.11, message: "Graft mode cleanup now follows source deletions: deleting a single file prunes empty mirror folders and empty ancestors, and deleting a source folder recursively removes the whole mirrored subtree (including nested mirrors). Folder listings also prune empty mirror folders even when the source folder is empty, and post-delete waits were extended for large deletions." },
   { version: 9.8, message: "Added an 'Auto-organize album info' backend switch in the System tab, enabled by default. It controls only the targeted album info organization; album cover distribution is unchanged. When off, folders are left untouched by the organizer." },
   { version: 9.7, message: "Album info organization now only moves targeted files: nfo/txt/pdf/cue/log/playlists/checksums and cover-style images (cover/front/folder/back/booklet/...). Other images, unknown and video files stay at the root. The clutter>audio guard still counts all non-music files and blocks both organization and cover distribution." },
   { version: 9.6, message: "The non-music > audio guard now also prevents album cover distribution: a file dump with only a few songs gets neither reorganization nor cache covers. cache, album info and system files are excluded from the count; equal counts are still allowed." },
@@ -767,8 +769,8 @@ exports.init = api => {
     return fileName.replace(/\.[^.]+$/, '')
   }
 
-  const SUPPORTED_VIDEO_EXTS = ['webm', 'avi', 'mkv', 'mp4', 'mov', 'mpg', 'wmv', 'ts', 'rmvb', 'rm', 'dat', 'vob', 'flv', 'm4v', '3gp', 'mpeg']
-  const SUPPORTED_AUDIO_EXTS = ['mp3', 'flac', 'm4a', 'ogg', 'opus', 'wma', 'aiff', 'aif', 'alac', 'dsd', 'dsf', 'dff', 'ape', 'wav', 'aac']
+  const SUPPORTED_VIDEO_EXTS = ['webm', 'avi', 'mkv', 'mp4', 'mov', 'mpg', 'wmv', 'ts', 'm2ts', 'rmvb', 'rm', 'dat', 'vob', 'flv', 'm4v', '3gp', 'mpeg', 'strm', 'm3u8', 'mpd']
+  const SUPPORTED_AUDIO_EXTS = ['mp3', 'flac', 'm4a', 'ogg', 'opus', 'wma', 'aiff', 'aif', 'alac', 'dsd', 'dsf', 'dff', 'ape', 'wav', 'aac', 'm3u']
 
   // ================ Graft Mode Mirrors ================
   // graftPath is a VFS path (e.g. /images/cache). Mirrors keep the media folder
@@ -786,6 +788,7 @@ exports.init = api => {
   const graftMirrorQueue = []
   const graftMirrorQueued = new Set()
   let graftMirrorRunning = false
+  const cacheMirrorStates = new Map()
 
   function stripFinalSep(path) {
     if (/^[A-Za-z]:[\\/]$/.test(path) || path === '/' || path === '\\') return path
@@ -800,6 +803,26 @@ exports.init = api => {
   function isInsideFolder(parent, child) {
     const rel = relative(resolve(parent), resolve(child))
     return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel))
+  }
+
+  function isStrictlyInsideFolder(parent, child) {
+    const rel = relative(resolve(parent), resolve(child))
+    return !!rel && rel !== '.' && !rel.startsWith('..') && !isAbsolute(rel)
+  }
+
+  // Remove empty mirror folders from startDir upward, stopping before graftRoot.
+  async function pruneEmptyGraftAncestors(startDir, graftRoot) {
+    if (!startDir || !graftRoot) return
+    const rootPath = resolve(graftRoot)
+    let current = resolve(startDir)
+    while (isStrictlyInsideFolder(rootPath, current)) {
+      try {
+        await fsp.rmdir(current)
+      } catch (e) {
+        if (e.code !== 'ENOENT') return
+      }
+      current = dirname(current)
+    }
   }
 
   function decodeVfsSegment(segment) {
@@ -1062,6 +1085,234 @@ exports.init = api => {
     }
   }
 
+  // Collect files that belong in the graft mirror. Directories with no files
+  // are deliberately omitted so the mirror does not accumulate empty folders.
+  async function collectMirrorCacheFiles(localDir, excluded, depth, prefix, files) {
+    let entries
+    try {
+      entries = await fsp.readdir(localDir, { withFileTypes: true })
+    } catch {
+      return false
+    }
+    for (const entry of entries) {
+      if (cleanupDisposed) return false
+      if (depth === 0 && excluded.has(entry.name)) continue
+      const localPath = join(localDir, entry.name)
+      const relPath = prefix ? prefix + '/' + entry.name : entry.name
+      let stat
+      try {
+        stat = await fsp.lstat(localPath)
+      } catch {
+        continue
+      }
+      if (stat.isDirectory()) {
+        if (!(await collectMirrorCacheFiles(localPath, excluded, depth + 1, relPath, files)))
+          return false
+      } else if (stat.isFile()) {
+        files.set(relPath, {
+          size: stat.size,
+          mtimeMs: stat.mtimeMs,
+          atimeMs: stat.atimeMs,
+          source: localPath
+        })
+      }
+    }
+    return true
+  }
+
+  // Subsequent syncs use the previous local file state: only new/changed local
+  // files are copied and files removed locally are removed from the graft,
+  // without scanning the whole graft cache tree again.
+  async function syncGraftCacheIncremental(localCache, graftCache, root, excluded, state) {
+    const current = new Map()
+    if (!(await collectMirrorCacheFiles(localCache, excluded, 0, '', current))) return false
+    const previous = state.files || new Map()
+
+    for (const relPath of previous.keys()) {
+      if (current.has(relPath)) continue
+      const graftPath = join(graftCache, ...relPath.split('/'))
+      await fsp.rm(graftPath, { recursive: true, force: true })
+      await pruneEmptyGraftAncestors(dirname(graftPath), root)
+    }
+
+    for (const [relPath, info] of current) {
+      if (cleanupDisposed) return false
+      const prev = previous.get(relPath)
+      if (prev && prev.size === info.size && Math.abs(prev.mtimeMs - info.mtimeMs) < 1000)
+        continue
+      const graftPath = join(graftCache, ...relPath.split('/'))
+      try {
+        const graftStat = await fsp.stat(graftPath).catch(() => null)
+        if (graftStat && !graftStat.isFile())
+          await fsp.rm(graftPath, { recursive: true, force: true })
+        await fsp.mkdir(dirname(graftPath), { recursive: true })
+        await fsp.copyFile(info.source, graftPath)
+        await fsp.utimes(graftPath, new Date(info.atimeMs), new Date(info.mtimeMs)).catch(() => {})
+      } catch (e) {
+        if (e.code === 'ENOENT') {
+          await fsp.rm(graftPath, { recursive: true, force: true }).catch(() => {})
+          await pruneEmptyGraftAncestors(dirname(graftPath), root)
+          current.delete(relPath)
+          continue
+        }
+        debugLog(`[Graft] Incremental cache mirror failed ${info.source}: ${e.message}`)
+        return false
+      }
+    }
+
+    const files = new Map()
+    for (const [relPath, info] of current)
+      files.set(relPath, { size: info.size, mtimeMs: info.mtimeMs })
+    state.files = files
+    return true
+  }
+
+  // Mirror the folder's whole local cache directory into the graft copy. The
+  // first sync compares both trees; later syncs use the cached local manifest.
+  async function syncGraftCacheMirror(folder, forceFull = false) {
+    if (cleanupDisposed || !folder) return
+    if (!graftEnabled()) return
+    const segments = decodedSegments(folderVfsFor(folder))
+    if (!segments || !segments.length) return
+    const root = await getGraftRoot()
+    if (!root) return
+    const localCache = join(folder, CACHE_DIR)
+    const graftCache = join(root, ...segments, CACHE_DIR)
+    const rel = relative(root, graftCache)
+    if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) return
+    if (isInsideFolder(localCache, graftCache) || isInsideFolder(graftCache, localCache)) return
+
+    const excluded = new Set()
+    if (!graftVideoEnabled()) excluded.add(VIDEO_THUMBNAIL_DIR)
+    if (!graftMusicEnabled()) {
+      excluded.add(COVERS_DIR)
+      excluded.add('cover.jpg')
+    }
+
+    const key = folderKey(folder)
+    const signature = `${root}|${segments.join('/')}|${graftVideoEnabled() ? 1 : 0}${graftMusicEnabled() ? 1 : 0}`
+    const localStat = await fsp.stat(localCache).catch(() => null)
+    if (!localStat || !localStat.isDirectory()) {
+      await fsp.rm(graftCache, { recursive: true, force: true })
+      await pruneEmptyGraftAncestors(dirname(graftCache), root)
+      cacheMirrorStates.delete(key)
+      return
+    }
+
+    const previous = cacheMirrorStates.get(key)
+    if (!forceFull && previous && previous.signature === signature) {
+      const graftExists = await fsp.access(graftCache).then(() => true, () => false)
+      let canUseIncremental = false
+      if (graftExists) {
+        const graftEntries = await fsp.readdir(graftCache).catch(() => null)
+        canUseIncremental = !!graftEntries
+          && (graftEntries.length > 0 || !(previous.files && previous.files.size))
+      } else {
+        // With no previous mirrored files, the incremental path can create the
+        // graft mirror from the current local files.
+        canUseIncremental = !(previous.files && previous.files.size)
+      }
+      if (canUseIncremental
+        && await syncGraftCacheIncremental(localCache, graftCache, root, excluded, previous))
+        return
+    }
+
+    const syncDir = async (localDir, graftDir, depth) => {
+      if (cleanupDisposed) return
+      let localEntries
+      try {
+        localEntries = await fsp.readdir(localDir, { withFileTypes: true })
+      } catch {
+        return
+      }
+      const included = localEntries.filter(entry =>
+        !(depth === 0 && excluded.has(entry.name)))
+      if (!included.length) {
+        await fsp.rm(graftDir, { recursive: true, force: true })
+        return
+      }
+
+      let graftStat = await fsp.stat(graftDir).catch(() => null)
+      if (graftStat && !graftStat.isDirectory()) {
+        await fsp.rm(graftDir, { recursive: true, force: true })
+        graftStat = null
+      }
+      if (!graftStat) await fsp.mkdir(graftDir, { recursive: true }).catch(() => {})
+
+      let graftEntries = []
+      try {
+        graftEntries = await fsp.readdir(graftDir, { withFileTypes: true })
+      } catch {}
+      const localMap = new Map(included.map(entry => [entry.name, entry]))
+      for (const graftEntry of graftEntries) {
+        if (localMap.has(graftEntry.name)) continue
+        if (depth === 0 && excluded.has(graftEntry.name)) {
+          await fsp.rm(join(graftDir, graftEntry.name), { recursive: true, force: true })
+          continue
+        }
+        // Avoid deleting a file that appeared locally after our snapshot.
+        if (await fsp.access(join(localDir, graftEntry.name)).then(() => true, () => false))
+          continue
+        await fsp.rm(join(graftDir, graftEntry.name), { recursive: true, force: true })
+      }
+
+      for (const entry of included) {
+        if (cleanupDisposed) return
+        const localPath = join(localDir, entry.name)
+        const graftPath = join(graftDir, entry.name)
+        let stat
+        try {
+          stat = await fsp.lstat(localPath)
+        } catch {
+          continue
+        }
+        if (stat.isDirectory()) {
+          await syncDir(localPath, graftPath, depth + 1)
+          continue
+        }
+        if (!stat.isFile()) continue
+
+        let graftFileStat = await fsp.stat(graftPath).catch(() => null)
+        if (graftFileStat && !graftFileStat.isFile()) {
+          await fsp.rm(graftPath, { recursive: true, force: true })
+          graftFileStat = null
+        }
+        if (graftFileStat && graftFileStat.size === stat.size
+          && Math.abs(graftFileStat.mtimeMs - stat.mtimeMs) < 1000) continue
+
+        try {
+          await fsp.mkdir(dirname(graftPath), { recursive: true })
+          await fsp.copyFile(localPath, graftPath)
+          await fsp.utimes(graftPath, stat.atime, stat.mtime).catch(() => {})
+        } catch (e) {
+          debugLog(`[Graft] Full cache mirror failed ${localPath}: ${e.message}`)
+        }
+      }
+
+      try {
+        if (!(await fsp.readdir(graftDir)).length)
+          await fsp.rmdir(graftDir).catch(() => {})
+      } catch {}
+    }
+
+    await syncDir(localCache, graftCache, 0)
+    await pruneEmptyGraftAncestors(dirname(graftCache), root)
+
+    const current = new Map()
+    if (await collectMirrorCacheFiles(localCache, excluded, 0, '', current)) {
+      const files = new Map()
+      for (const [relPath, info] of current)
+        files.set(relPath, { size: info.size, mtimeMs: info.mtimeMs })
+      cacheMirrorStates.set(key, { signature, files })
+      if (cacheMirrorStates.size > 1000) {
+        const first = cacheMirrorStates.keys().next().value
+        cacheMirrorStates.delete(first)
+      }
+    } else {
+      cacheMirrorStates.delete(key)
+    }
+  }
+
   function queueGraftMirror(localPath, kind, safe) {
     if (!graftEnabled() || cleanupDisposed) return
     if (graftMirrorQueued.has(localPath)) return
@@ -1144,22 +1395,22 @@ exports.init = api => {
       attempts++
       const exists = await fsp.access(folderSource).then(() => true, () => false)
       if (exists) {
-        if (attempts < 3) api.setTimeout(check, 1500)
+        if (attempts < 300) api.setTimeout(check, 1000)
+        else debugLog(`[Graft] Skipped mirror cleanup, source still exists: ${folderSource}`)
         return
       }
       try {
         const root = await getGraftRoot()
-        const segments = vfsSegments(vfsFolder)
+        const segments = decodedSegments(vfsFolder)
         if (!root || !segments || !segments.length) return
-        for (const subDir of [VIDEO_THUMBNAIL_DIR, COVERS_DIR]) {
-          const destination = join(root, ...segments, CACHE_DIR, subDir)
-          const rel = relative(root, destination)
-          if (!rel || rel.startsWith('..') || isAbsolute(rel)) continue
-          await fsp.rm(destination, { recursive: true, force: true })
-        }
-        // Only removes empty directories, so other mirrors are untouched.
-        await fsp.rmdir(join(root, ...segments, CACHE_DIR)).catch(() => {})
-        await fsp.rmdir(join(root, ...segments)).catch(() => {})
+        const destination = join(root, ...segments)
+        const rel = relative(root, destination)
+        if (!rel || rel === '.' || rel.startsWith('..') || isAbsolute(rel)) return
+        // The source folder is gone: its whole mirrored subtree (including
+        // mirrored subfolders) is now orphaned.
+        await fsp.rm(destination, { recursive: true, force: true })
+        await pruneEmptyGraftAncestors(dirname(destination), root)
+        cacheMirrorStates.delete(folderKey(folderSource))
         debugLog(`[Graft] Removed mirrored folder: ${vfsFolder}`)
       } catch (e) {
         debugLog(`[Graft] Folder cleanup failed: ${e.message}`)
@@ -1169,12 +1420,14 @@ exports.init = api => {
   }
 
   // Config/VFS changes can move the graft root: drop the cached resolution.
-  api.subscribeConfig(['enableGraftMode', 'graftPath'], () => {
+  api.subscribeConfig(['enableGraftMode', 'graftPath', 'graftVideoCovers', 'graftMusicCovers'], () => {
     graftRootCache = { at: 0, path: '' }
+    cacheMirrorStates.clear()
   })
   api.events.on('config.vfs', () => {
     mountsCache = null
     graftRootCache = { at: 0, path: '' }
+    cacheMirrorStates.clear()
   })
 
   // ================ Orphan Thumbnail Cleanup ================
@@ -1323,18 +1576,20 @@ exports.init = api => {
   async function pruneEmptyCacheDirs(folder, graft) {
     if (cleanupDisposed || !folder) return
     let cachePath
+    let graftRoot = ''
     if (graft) {
       if (!graftEnabled()) return
-      const root = await getGraftRoot()
+      graftRoot = await getGraftRoot()
       const segments = decodedSegments(folderVfsFor(folder))
-      if (!root || !segments || !segments.length) return
-      cachePath = join(root, ...segments, CACHE_DIR)
+      if (!graftRoot || !segments || !segments.length) return
+      cachePath = join(graftRoot, ...segments, CACHE_DIR)
     } else {
       cachePath = join(folder, CACHE_DIR)
     }
     await removeEmptyCacheDir(join(cachePath, VIDEO_THUMBNAIL_DIR))
     await removeEmptyCacheDir(join(cachePath, COVERS_DIR))
     await removeEmptyCacheDir(cachePath)
+    if (graft) await pruneEmptyGraftAncestors(dirname(cachePath), graftRoot)
   }
 
   // ================ Album Cover Distribution ================
@@ -1506,6 +1761,13 @@ exports.init = api => {
     }
     if (made)
       debugLog(`[AlbumCover] Distributed ${made} cover(s) in ${folder}`)
+    if (graftEnabled()) {
+      try {
+        await syncGraftCacheMirror(folder)
+      } catch (e) {
+        debugLog(`[AlbumCover] Graft cache mirror failed: ${e.message}`)
+      }
+    }
   }
 
   async function ensureAlbumCover(folder) {
@@ -1814,12 +2076,17 @@ exports.init = api => {
   // Check and clean a single folder (non recursive: every folder has its own cache).
   async function reconcileFolder(folder) {
     const report = { deleted: 0, freedBytes: 0, skipped: '' }
-    if (!cleanupEnabled()) {
+    if (!cleanupEnabled() && !graftEnabled()) {
       report.skipped = 'disabled'
       return report
     }
     if (!folder) {
       report.skipped = 'no-folder'
+      return report
+    }
+    // CloudMusics has its own cache/quota cleanup; do not poll or scan its tree.
+    if (/[\\/]CloudMusics([\\/]|$)/i.test(String(folder))) {
+      report.skipped = 'cloudmusics-owned'
       return report
     }
 
@@ -1854,7 +2121,8 @@ exports.init = api => {
     }
     if (!entries.length) {
       // An empty folder more likely means an unavailable mount than "everything was deleted":
-      // never mass-delete in that case.
+      // never mass-delete in that case. Empty mirror folders are safe to prune.
+      if (graftEnabled()) await pruneEmptyCacheDirs(folder, true)
       report.skipped = 'empty-folder'
       return report
     }
@@ -1874,28 +2142,19 @@ exports.init = api => {
       if (!cleanupEnabled()) break
       await cleanCacheDir(join(folder, CACHE_DIR, target.subDir), target, media, report)
     }
-    await pruneEmptyCacheDirs(folder, false)
+    if (cleanupEnabled()) await pruneEmptyCacheDirs(folder, false)
 
-    // Clean the mirrored copy as well, when graft mode is active and the
-    // folder can be mapped back to its VFS path.
-    if (graftEnabled() && cleanupEnabled()) {
-      const root = await getGraftRoot()
-      const segments = decodedSegments(folderVfsFor(folder))
-      if (root && segments && segments.length) {
-        for (const target of CLEANUP_TARGETS) {
-          if (target.kind === 'video' && !graftVideoEnabled()) continue
-          if (target.kind === 'audio' && !graftMusicEnabled()) continue
-          await cleanCacheDir(join(root, ...segments, CACHE_DIR, target.subDir), target, media, report)
-        }
-        await pruneEmptyCacheDirs(folder, true)
-      }
-    }
+    // The graft cache is a full mirror of the local cache: synchronize the
+    // whole tree instead of doing a second orphan scan on the mirror side.
+    if (graftEnabled())
+      await syncGraftCacheMirror(folder)
     return report
   }
 
   // Called from the listDiskFolder event: cheap pre-check, then queue in background.
   function queueFolderCleanup(folder) {
-    if (cleanupDisposed || !cleanupEnabled()) return
+    if (cleanupDisposed) return
+    if (!cleanupEnabled() && !graftEnabled()) return
     if (!folder || folderScanQueue.has(folder)) return
     if (folderScanQueue.size >= CLEANUP_QUEUE_MAX) return
     let hasCache = false
@@ -1919,7 +2178,7 @@ exports.init = api => {
     let scanned = 0
     try {
       while (folderScanQueue.size && !cleanupDisposed) {
-        if (!cleanupEnabled()) {
+        if (!cleanupEnabled() && !graftEnabled()) {
           folderScanQueue.clear()
           break
         }
@@ -2000,8 +2259,14 @@ exports.init = api => {
     }
 
     await pruneEmptyCacheDirs(folder, false)
-    if (graftEnabled())
+    if (graftEnabled()) {
       await pruneEmptyCacheDirs(folder, true)
+      try {
+        await syncGraftCacheMirror(folder)
+      } catch (e) {
+        debugLog(`[Cleanup] Graft cache mirror sync failed: ${e.message}`)
+      }
+    }
     return result
   }
 
@@ -2013,7 +2278,7 @@ exports.init = api => {
       // HFS emits "deleting" before removing the file: wait for the removal.
       const exists = await fsp.access(filePath).then(() => true, () => false)
       if (exists) {
-        if (attempts < 10) api.setTimeout(check, 250)
+        if (attempts < 60) api.setTimeout(check, 500)
         return
       }
       try {
@@ -2257,6 +2522,8 @@ exports.init = api => {
 
   async function startPlaybackBatch(ctx, uri) {
     if (cleanupDisposed) return { started: false }
+    if (/^\/CloudMusics\/Bilibili-Music\//.test(String(uri || '')))
+      return { started: false }
     let node
     try {
       const vfs = api.require('./vfs')
@@ -2295,6 +2562,9 @@ exports.init = api => {
   const pendingTasks = new Map()
 
   async function extractThumbnailWithDebounce(filePath, vfsFolder) {
+    // CloudMusics manages its own placeholders/streams; extracting media covers
+    // from its 0-byte mirror causes repeated ffmpeg work and HFS heap growth.
+    if (/[\\/]CloudMusics[\\/]/i.test(String(filePath || ''))) return
     if (vfsFolder) rememberFolderVfs(dirname(filePath), vfsFolder)
     const key = filePath
     const debounceDelay = api.getConfig('thumbnail_debounce_delay') || 2000
@@ -2318,6 +2588,10 @@ exports.init = api => {
           debugLog(`[Debounce] Executing thumbnail extraction: ${basename(filePath)}`)
           await extractThumbnail(filePath)
         } catch (e) {
+          try {
+            const marker = join(dirname(filePath), '.mv-cover-failed-' + basename(filePath).replace(/[<>:"/\\|?*]/g, '_') + '.json')
+            fs.writeFileSync(marker, JSON.stringify({ at: Date.now() }))
+          } catch {}
           debugLog(`[Debounce] Thumbnail extraction failed: ${e.message}`)
         } finally {
           resolve()
@@ -2332,7 +2606,20 @@ exports.init = api => {
   }
 
   async function extractThumbnail(filePath) {
+    // CloudMusics uses 0-byte placeholder files. Running ffmpeg on them cannot
+    // produce a cover and only creates retry storms / memory spikes.
+    try {
+      const st = fs.statSync(filePath)
+      if (!st.isFile() || st.size <= 1024) return
+    }
+    catch { return }
     const ext = getFileExtension(filePath)
+    const failMarker = join(dirname(filePath), '.mv-cover-failed-' + basename(filePath).replace(/[<>:"/\\|?*]/g, '_') + '.json')
+    try {
+      const failedAt = JSON.parse(fs.readFileSync(failMarker, 'utf8')).at || 0
+      if (Date.now() - failedAt < 24 * 60 * 60 * 1000) return
+    }
+    catch {}
 
     const isVideo = SUPPORTED_VIDEO_EXTS.includes(ext)
     const isAudio = SUPPORTED_AUDIO_EXTS.includes(ext)
